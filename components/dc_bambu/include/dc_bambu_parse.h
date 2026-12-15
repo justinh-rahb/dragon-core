@@ -268,7 +268,7 @@ static inline bool dc_bambu_modern_external_filament(const char *print,
                 slot ? dc_bambu_json_object_end(slot) + 1 : NULL, slots))) {
         long id = -1;
         if (!dc_bambu_json_member_long(slot, "id", &id) || id != tray_id) continue;
-        char type[32] = {0};
+        char type[16] = {0};
         if (!dc_bambu_json_member_string(slot, "tray_type", type, sizeof type)) {
             *result = DC_FILA_ABSENT;
         } else if (type[0]) {
