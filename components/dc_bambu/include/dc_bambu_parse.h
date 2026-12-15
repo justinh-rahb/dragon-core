@@ -236,6 +236,53 @@ static inline const char *dc_bambu_json_next_array_object(const char *cursor,
     return NULL;
 }
 
+// Resolve a modern external-spool selection. Recent Bambu firmware reports the
+// active address in print.device.extruder.info[].snow, packed as
+// (tray/AMS ID << 8) | slot. External virtual slots use IDs 254/255 and their
+// material is reported in print.vir_slot. Return false when `snow` does not
+// indicate an external slot so older tray_now/vt_tray reports can still work.
+static inline bool dc_bambu_modern_external_filament(const char *print,
+                                                       char *out, size_t outsz,
+                                                       dc_fila_result_t *result)
+{
+    const char *device = dc_bambu_json_direct_member(print, "device");
+    const char *extruder = device ? dc_bambu_json_direct_member(device, "extruder") : NULL;
+    const char *info = extruder ? dc_bambu_json_direct_member(extruder, "info") : NULL;
+    const char *entry = info ? dc_bambu_json_next_array_object(NULL, info) : NULL;
+    long snow = -1;
+    if (!entry || !dc_bambu_json_member_long(entry, "snow", &snow)) return false;
+
+    long tray_id = (snow >> 8) & 0xff;
+    if (tray_id != 254 && tray_id != 255) return false;
+
+    // A modern external selection takes precedence over tray_now. If this is a
+    // delta without its virtual-slot payload, preserve the last known filament
+    // instead of falling back to a potentially stale AMS selection.
+    const char *slots = dc_bambu_json_direct_member(print, "vir_slot");
+    if (!slots || *slots != '[') {
+        *result = DC_FILA_ABSENT;
+        return true;
+    }
+    const char *slot = NULL;
+    while ((slot = dc_bambu_json_next_array_object(
+                slot ? dc_bambu_json_object_end(slot) + 1 : NULL, slots))) {
+        long id = -1;
+        if (!dc_bambu_json_member_long(slot, "id", &id) || id != tray_id) continue;
+        char type[32] = {0};
+        if (!dc_bambu_json_member_string(slot, "tray_type", type, sizeof type)) {
+            *result = DC_FILA_ABSENT;
+        } else if (type[0]) {
+            snprintf(out, outsz, "%s", type);
+            *result = DC_FILA_PRESENT;
+        } else {
+            *result = DC_FILA_EMPTY;
+        }
+        return true;
+    }
+    *result = DC_FILA_ABSENT;
+    return true;
+}
+
 // Resolve the ACTIVE filament type from a Bambu report. Bambu lists loaded filaments
 // under print.ams (AMS units, tray[].tray_type) and print.vt_tray (external spool),
 // with print.ams.tray_now selecting the active global tray index (254 = external
@@ -243,6 +290,12 @@ static inline const char *dc_bambu_json_next_array_object(const char *cursor,
 static inline dc_fila_result_t dc_bambu_active_filament(const char *json, char *out, size_t outsz)
 {
     out[0] = '\0';
+    const char *print = dc_bambu_json_direct_member(json, "print");
+    if (print && *print == '{') {
+        dc_fila_result_t modern_result = DC_FILA_ABSENT;
+        if (dc_bambu_modern_external_filament(print, out, outsz, &modern_result))
+            return modern_result;
+    }
     const char *ams = dc_bambu_json_find_object(json, "\"ams\"");
     const char *vt = dc_bambu_json_find_object(json, "\"vt_tray\"");
     if ((!ams || *ams != '{') && (!vt || *vt != '{')) return DC_FILA_ABSENT;
