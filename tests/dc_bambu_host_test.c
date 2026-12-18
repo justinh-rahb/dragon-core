@@ -176,6 +176,35 @@ int main(void)
     // deltas. Keep the selection and material, and ignore stale tray_now data.
     {
         dc_bambu_filament_state_t state = {0};
+        expect_fila_update("switch starts on AMS PETG",
+            "{\"print\":{\"ams\":{\"ams\":[{\"id\":0,\"tray\":[{\"id\":0,\"tray_type\":\"PETG\"}]}],\"tray_now\":0}}}",
+            &state, DC_FILA_PRESENT, "PETG");
+        expect_fila_update("external catalog arrives first",
+            "{\"print\":{\"vir_slot\":[{\"id\":255,\"tray_type\":\"TPU\"}]}}",
+            &state, DC_FILA_ABSENT, NULL);
+        expect_fila_update("temporary no selection",
+            "{\"print\":{\"device\":{\"extruder\":{\"info\":[{\"snow\":65535}]}}}}",
+            &state, DC_FILA_EMPTY, NULL);
+        expect_fila_update("external selection arrives later",
+            "{\"print\":{\"device\":{\"extruder\":{\"info\":[{\"snow\":65280}]}}}}",
+            &state, DC_FILA_PRESENT, "TPU");
+    }
+    {
+        dc_bambu_filament_state_t state = {0};
+        // Bambu can report the virtual-slot catalog before selecting the slot.
+        // That first delta is not active filament, but its material must be kept.
+        expect_fila_update("virtual slot before selection",
+            "{\"print\":{\"vir_slot\":[{\"id\":255,\"tray_type\":\"TPU\"}]}}",
+            &state, DC_FILA_ABSENT, NULL);
+        expect_fila_update("selection after slot catalog",
+            "{\"print\":{\"device\":{\"extruder\":{\"info\":[{\"snow\":65280}]}}}}",
+            &state, DC_FILA_PRESENT, "TPU");
+        expect_fila_update("active external cached delta",
+            "{\"print\":{\"bed_temper\":60}}", &state,
+            DC_FILA_PRESENT, "TPU");
+    }
+    {
+        dc_bambu_filament_state_t state = {0};
         expect_fila_update("modern snow only",
             "{\"print\":{\"device\":{\"extruder\":{\"info\":[{\"snow\":65280}]}}}}",
             &state, DC_FILA_ABSENT, NULL);
@@ -194,8 +223,9 @@ int main(void)
         expect_fila_update("modern unload",
             "{\"print\":{\"device\":{\"extruder\":{\"info\":[{\"snow\":65535}]}}}}",
             &state, DC_FILA_EMPTY, NULL);
-        expect_fila_update("after unload no stale type",
-            "{\"print\":{\"bed_temper\":60}}", &state, DC_FILA_ABSENT, NULL);
+        expect_fila_update("external reselect after unload",
+            "{\"print\":{\"device\":{\"extruder\":{\"info\":[{\"snow\":65280}]}}}}",
+            &state, DC_FILA_PRESENT, "TPU");
     }
 
     // Reproduce the bounded MQTT receive buffer: the modern selection and slot

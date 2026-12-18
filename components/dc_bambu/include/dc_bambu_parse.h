@@ -362,6 +362,8 @@ typedef struct {
     uint16_t snow;
     bool have_material;
     char material[16];
+    bool virtual_slot_known[2];  // Bambu virtual spool IDs 254 and 255
+    char virtual_slot_type[2][16];
 } dc_bambu_filament_state_t;
 
 static inline bool dc_bambu_modern_snow(const char *print, uint16_t *snow)
@@ -441,15 +443,45 @@ static inline dc_fila_result_t dc_bambu_modern_filament(const char *print,
     return DC_FILA_ABSENT;
 }
 
+// Bambu sends push-status deltas, so the virtual-slot catalog can arrive before
+// the extruder selects that slot (or after a temporary no-selection update).
+// Keep the two external-slot materials independently from the active selector.
+static inline void dc_bambu_cache_virtual_slots(
+    const char *print, dc_bambu_filament_state_t *state)
+{
+    const char *slots = dc_bambu_json_direct_member(print, "vir_slot");
+    const char *slot = NULL;
+    const char *cursor = NULL;
+    while (slots && *slots == '[' &&
+           (slot = dc_bambu_json_next_array_object(cursor, slots))) {
+        long id = -1;
+        char type[16];
+        if (dc_bambu_json_member_long(slot, "id", &id) &&
+            (id == 254 || id == 255) &&
+            dc_bambu_json_member_string(slot, "tray_type", type, sizeof type)) {
+            unsigned index = (unsigned)id - 254U;
+            snprintf(state->virtual_slot_type[index],
+                     sizeof state->virtual_slot_type[index], "%s", type);
+            state->virtual_slot_known[index] = true;
+        }
+        const char *end = dc_bambu_json_object_end(slot);
+        if (!end) break;
+        cursor = end + 1;
+    }
+}
+
 static inline dc_fila_result_t dc_bambu_active_filament_update(
     const char *json, char *out, size_t outsz, dc_bambu_filament_state_t *state)
 {
     out[0] = '\0';
     const char *print = dc_bambu_json_direct_member(json, "print");
+    if (print && *print == '{') dc_bambu_cache_virtual_slots(print, state);
     uint16_t incoming = 0;
     if (print && *print == '{' && dc_bambu_modern_snow(print, &incoming)) {
         if (incoming == UINT16_MAX) {
-            memset(state, 0, sizeof *state);
+            state->modern_selection = false;
+            state->have_material = false;
+            state->material[0] = '\0';
             return DC_FILA_EMPTY;
         }
         if (!state->modern_selection || state->snow != incoming) {
@@ -470,6 +502,20 @@ static inline dc_fila_result_t dc_bambu_active_filament_update(
             state->have_material = false;
             state->material[0] = '\0';
             return r;
+        }
+        unsigned unit_id = state->snow >> 8;
+        if ((unit_id == 254 || unit_id == 255) &&
+            state->virtual_slot_known[unit_id - 254U]) {
+            const char *type = state->virtual_slot_type[unit_id - 254U];
+            if (!type[0]) {
+                state->have_material = false;
+                state->material[0] = '\0';
+                return DC_FILA_EMPTY;
+            }
+            snprintf(state->material, sizeof state->material, "%s", type);
+            state->have_material = true;
+            snprintf(out, outsz, "%s", state->material);
+            return DC_FILA_PRESENT;
         }
         if (state->have_material) {
             snprintf(out, outsz, "%s", state->material);
