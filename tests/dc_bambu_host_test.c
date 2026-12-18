@@ -19,6 +19,20 @@ static void expect_fila(const char *name, const char *json,
            R[r], r == DC_FILA_PRESENT ? got : "-");
 }
 
+static void expect_fila_update(const char *name, const char *json,
+                               dc_bambu_filament_state_t *state,
+                               dc_fila_result_t want_r, const char *want_s)
+{
+    char got[16];
+    dc_fila_result_t r = dc_bambu_active_filament_update(json, got, sizeof got, state);
+    int ok = (r == want_r) && (want_r != DC_FILA_PRESENT || strcmp(got, want_s) == 0);
+    if (!ok) fails++;
+    static const char *R[] = { "ABSENT", "EMPTY", "PRESENT" };
+    printf("[%s] %-22s want=%s/%-6s got=%s/%s\n", ok ? "PASS" : "FAIL", name,
+           R[want_r], want_r == DC_FILA_PRESENT ? want_s : "-",
+           R[r], r == DC_FILA_PRESENT ? got : "-");
+}
+
 static void expect_zone(const char *filament, int want_idx)
 {
     static const char *const names[] = { "PLA", "PETG", "ABS", "ASA", "PC", "TPU" };
@@ -157,6 +171,78 @@ int main(void)
     expect_fila("explicit no spool",
         "{\"print\":{\"ams\":{\"tray_now\":\"255\"}}}",
         DC_FILA_EMPTY, NULL);
+
+    // Modern reports may split the selected address and its material across
+    // deltas. Keep the selection and material, and ignore stale tray_now data.
+    {
+        dc_bambu_filament_state_t state = {0};
+        expect_fila_update("switch starts on AMS PETG",
+            "{\"print\":{\"ams\":{\"ams\":[{\"id\":0,\"tray\":[{\"id\":0,\"tray_type\":\"PETG\"}]}],\"tray_now\":0}}}",
+            &state, DC_FILA_PRESENT, "PETG");
+        expect_fila_update("external catalog arrives first",
+            "{\"print\":{\"vir_slot\":[{\"id\":255,\"tray_type\":\"TPU\"}]}}",
+            &state, DC_FILA_ABSENT, NULL);
+        expect_fila_update("temporary no selection",
+            "{\"print\":{\"device\":{\"extruder\":{\"info\":[{\"snow\":65535}]}}}}",
+            &state, DC_FILA_EMPTY, NULL);
+        expect_fila_update("external selection arrives later",
+            "{\"print\":{\"device\":{\"extruder\":{\"info\":[{\"snow\":65280}]}}}}",
+            &state, DC_FILA_PRESENT, "TPU");
+    }
+    {
+        dc_bambu_filament_state_t state = {0};
+        // Bambu can report the virtual-slot catalog before selecting the slot.
+        // That first delta is not active filament, but its material must be kept.
+        expect_fila_update("virtual slot before selection",
+            "{\"print\":{\"vir_slot\":[{\"id\":255,\"tray_type\":\"TPU\"}]}}",
+            &state, DC_FILA_ABSENT, NULL);
+        expect_fila_update("selection after slot catalog",
+            "{\"print\":{\"device\":{\"extruder\":{\"info\":[{\"snow\":65280}]}}}}",
+            &state, DC_FILA_PRESENT, "TPU");
+        expect_fila_update("active external cached delta",
+            "{\"print\":{\"bed_temper\":60}}", &state,
+            DC_FILA_PRESENT, "TPU");
+    }
+    {
+        dc_bambu_filament_state_t state = {0};
+        expect_fila_update("modern snow only",
+            "{\"print\":{\"device\":{\"extruder\":{\"info\":[{\"snow\":65280}]}}}}",
+            &state, DC_FILA_ABSENT, NULL);
+        expect_fila_update("modern slot delta",
+            "{\"print\":{\"vir_slot\":[{\"id\":255,\"tray_type\":\"TPU\"}]}}",
+            &state, DC_FILA_PRESENT, "TPU");
+        expect_fila_update("stale AMS delta",
+            "{\"print\":{\"ams\":{\"tray_now\":0},\"ams\":[{\"id\":0,\"tray\":[{\"id\":0,\"tray_type\":\"PETG\"}]}]}}",
+            &state, DC_FILA_PRESENT, "TPU");
+        expect_fila_update("modern source change",
+            "{\"print\":{\"device\":{\"extruder\":{\"info\":[{\"snow\":0}]}}}}",
+            &state, DC_FILA_ABSENT, NULL);
+        expect_fila_update("AMS material delta",
+            "{\"print\":{\"ams\":{\"ams\":[{\"id\":0,\"tray\":[{\"id\":0,\"tray_type\":\"ASA\"}]}]}}}",
+            &state, DC_FILA_PRESENT, "ASA");
+        expect_fila_update("modern unload",
+            "{\"print\":{\"device\":{\"extruder\":{\"info\":[{\"snow\":65535}]}}}}",
+            &state, DC_FILA_EMPTY, NULL);
+        expect_fila_update("external reselect after unload",
+            "{\"print\":{\"device\":{\"extruder\":{\"info\":[{\"snow\":65280}]}}}}",
+            &state, DC_FILA_PRESENT, "TPU");
+    }
+
+    // Reproduce the bounded MQTT receive buffer: the modern selection and slot
+    // are complete, but an unrelated large field leaves the outer JSON open.
+    {
+        const size_t cap = 16384;
+        char *large = malloc(cap);
+        const char *prefix = "{\"print\":{\"device\":{\"extruder\":{\"info\":[{\"snow\":65280}]}},\"vir_slot\":[{\"id\":255,\"tray_type\":\"TPU\"}],\"filler\":\"";
+        size_t n = strlen(prefix);
+        memcpy(large, prefix, n);
+        memset(large + n, 'x', cap - n - 1);
+        large[cap - 1] = '\0';
+        dc_bambu_filament_state_t state = {0};
+        expect_fila_update("RX limit nested material", large, &state,
+                           DC_FILA_PRESENT, "TPU");
+        free(large);
+    }
 
     // --- filament -> zone matching (case-insensitive prefix) ---
     expect_zone("PETG", 1);
