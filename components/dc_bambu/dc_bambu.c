@@ -69,6 +69,7 @@ static dc_bambu_status_t        s_status = {
     .state = DC_BAMBU_DISABLED, .bed_temp = NAN, .bed_target = NAN, .chamber_temp = NAN,
     .chamber_temp_age_ms = UINT32_MAX, .progress = -1,
 };
+static dc_bambu_filament_state_t s_filament_state;
 static esp_mqtt_client_handle_t s_client = NULL;
 
 static char   s_report_topic[80]  = {0};   // device/<serial>/report
@@ -192,7 +193,10 @@ static void parse_report(const char *json)
     // field; only the legacy flat chamber_temper is read here. Bed follow (the
     // goal) works on all models via bed_temper/bed_target_temper.
     char fila[16];
-    dc_fila_result_t fr = dc_bambu_active_filament(json, fila, sizeof fila);
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    dc_fila_result_t fr = dc_bambu_active_filament_update(
+        json, fila, sizeof fila, &s_filament_state);
+    xSemaphoreGive(s_lock);
     char gs[16];
     bool got_gs = dc_bambu_find_string(json, "\"gcode_state\"", gs, sizeof gs);  // print state
     uint32_t print_error_code = 0;
@@ -305,6 +309,7 @@ static void mqtt_event_handler(void *args, esp_event_base_t base, int32_t id, vo
         s_status.chamber_temp = NAN;
         s_status.chamber_temp_age_ms = UINT32_MAX;
         s_chamber_temp_us = 0;
+        memset(&s_filament_state, 0, sizeof s_filament_state);
         xSemaphoreGive(s_lock);
         esp_mqtt_client_subscribe(s_client, s_report_topic, 0);
         esp_mqtt_client_publish(s_client, s_request_topic, PUSHALL, 0, 0, 0);
@@ -317,6 +322,7 @@ static void mqtt_event_handler(void *args, esp_event_base_t base, int32_t id, vo
         s_status.chamber_temp = NAN;
         s_status.chamber_temp_age_ms = UINT32_MAX;
         s_chamber_temp_us = 0;
+        memset(&s_filament_state, 0, sizeof s_filament_state);
         xSemaphoreGive(s_lock);
         break;
 
@@ -366,6 +372,7 @@ static void status_reset(dc_bambu_state_t state)
     s_has_observed_active_job = false;
     s_completion_visible = false;
     s_completion_until_us = 0;
+    memset(&s_filament_state, 0, sizeof s_filament_state);
     xSemaphoreGive(s_lock);
 }
 
