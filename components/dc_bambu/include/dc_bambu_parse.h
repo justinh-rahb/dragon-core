@@ -388,8 +388,9 @@ static inline dc_fila_result_t dc_bambu_modern_filament(const char *print,
     if (unit_id == 254 || unit_id == 255) {
         const char *slots = dc_bambu_json_direct_member(print, "vir_slot");
         const char *slot = NULL;
-        while (slots && *slots == '[' && (slot = dc_bambu_json_next_array_object(
-                   slot ? dc_bambu_json_object_end(slot) + 1 : NULL, slots))) {
+        const char *cursor = NULL;
+        while (slots && *slots == '[' &&
+               (slot = dc_bambu_json_next_array_object(cursor, slots))) {
             long id = -1;
             if (dc_bambu_json_member_long(slot, "id", &id) && id == unit_id) {
                 if (!dc_bambu_json_member_string(slot, "tray_type", type, sizeof type))
@@ -398,6 +399,9 @@ static inline dc_fila_result_t dc_bambu_modern_filament(const char *print,
                 snprintf(out, outsz, "%s", type);
                 return DC_FILA_PRESENT;
             }
+            const char *end = dc_bambu_json_object_end(slot);
+            if (!end) break;
+            cursor = end + 1;
         }
         return DC_FILA_ABSENT;
     }
@@ -405,23 +409,34 @@ static inline dc_fila_result_t dc_bambu_modern_filament(const char *print,
     const char *ams = dc_bambu_json_direct_member(print, "ams");
     const char *units = ams ? dc_bambu_json_direct_member(ams, "ams") : NULL;
     const char *unit = NULL;
-    while (units && *units == '[' && (unit = dc_bambu_json_next_array_object(
-               unit ? dc_bambu_json_object_end(unit) + 1 : NULL, units))) {
+    const char *unit_cursor = NULL;
+    while (units && *units == '[' &&
+           (unit = dc_bambu_json_next_array_object(unit_cursor, units))) {
         long id = -1;
-        if (!dc_bambu_json_member_long(unit, "id", &id) || id != (long)unit_id) continue;
-        const char *trays = dc_bambu_json_direct_member(unit, "tray");
-        const char *tray = NULL;
-        while (trays && *trays == '[' && (tray = dc_bambu_json_next_array_object(
-                   tray ? dc_bambu_json_object_end(tray) + 1 : NULL, trays))) {
-            long id = -1;
-            if (!dc_bambu_json_member_long(tray, "id", &id) || id != (long)tray_id) continue;
-            if (!dc_bambu_json_member_string(tray, "tray_type", type, sizeof type))
-                return DC_FILA_ABSENT;
-            if (!type[0]) return DC_FILA_EMPTY;
-            snprintf(out, outsz, "%s", type);
-            return DC_FILA_PRESENT;
+        if (dc_bambu_json_member_long(unit, "id", &id) && id == (long)unit_id) {
+            const char *trays = dc_bambu_json_direct_member(unit, "tray");
+            const char *tray = NULL;
+            const char *tray_cursor = NULL;
+            while (trays && *trays == '[' &&
+                   (tray = dc_bambu_json_next_array_object(tray_cursor, trays))) {
+                long tray_id_in_report = -1;
+                if (dc_bambu_json_member_long(tray, "id", &tray_id_in_report) &&
+                    tray_id_in_report == (long)tray_id) {
+                    if (!dc_bambu_json_member_string(tray, "tray_type", type, sizeof type))
+                        return DC_FILA_ABSENT;
+                    if (!type[0]) return DC_FILA_EMPTY;
+                    snprintf(out, outsz, "%s", type);
+                    return DC_FILA_PRESENT;
+                }
+                const char *end = dc_bambu_json_object_end(tray);
+                if (!end) break;
+                tray_cursor = end + 1;
+            }
+            return DC_FILA_ABSENT;
         }
-        return DC_FILA_ABSENT;
+        const char *end = dc_bambu_json_object_end(unit);
+        if (!end) break;
+        unit_cursor = end + 1;
     }
     return DC_FILA_ABSENT;
 }
