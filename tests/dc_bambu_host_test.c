@@ -33,6 +33,16 @@ static void expect_fila_update(const char *name, const char *json,
            R[r], r == DC_FILA_PRESENT ? got : "-");
 }
 
+static void expect_pushall_request(const char *name,
+                                   dc_bambu_filament_state_t *state, int want)
+{
+    int got = dc_bambu_filament_take_refresh_request(state);
+    int ok = got == want;
+    if (!ok) fails++;
+    printf("[%s] pushall request %-18s want=%d got=%d\n",
+           ok ? "PASS" : "FAIL", name, want, got);
+}
+
 static void expect_zone(const char *filament, int want_idx)
 {
     static const char *const names[] = { "PLA", "PETG", "ABS", "ASA", "PC", "TPU" };
@@ -199,6 +209,7 @@ int main(void)
         expect_fila_update("selection after slot catalog",
             "{\"print\":{\"device\":{\"extruder\":{\"info\":[{\"snow\":65280}]}}}}",
             &state, DC_FILA_PRESENT, "TPU");
+        expect_pushall_request("catalog already known", &state, 0);
         expect_fila_update("active external cached delta",
             "{\"print\":{\"bed_temper\":60}}", &state,
             DC_FILA_PRESENT, "TPU");
@@ -208,9 +219,12 @@ int main(void)
         expect_fila_update("modern snow only",
             "{\"print\":{\"device\":{\"extruder\":{\"info\":[{\"snow\":65280}]}}}}",
             &state, DC_FILA_ABSENT, NULL);
+        expect_pushall_request("missing catalog", &state, 1);
+        expect_pushall_request("one-shot request", &state, 0);
         expect_fila_update("modern slot delta",
             "{\"print\":{\"vir_slot\":[{\"id\":255,\"tray_type\":\"TPU\"}]}}",
             &state, DC_FILA_PRESENT, "TPU");
+        expect_pushall_request("catalog refresh arrived", &state, 0);
         expect_fila_update("stale AMS delta",
             "{\"print\":{\"ams\":{\"tray_now\":0},\"ams\":[{\"id\":0,\"tray\":[{\"id\":0,\"tray_type\":\"PETG\"}]}]}}",
             &state, DC_FILA_PRESENT, "TPU");

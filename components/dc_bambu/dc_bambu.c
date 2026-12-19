@@ -196,6 +196,8 @@ static void parse_report(const char *json)
     xSemaphoreTake(s_lock, portMAX_DELAY);
     dc_fila_result_t fr = dc_bambu_active_filament_update(
         json, fila, sizeof fila, &s_filament_state);
+    bool request_pushall = dc_bambu_filament_take_refresh_request(&s_filament_state);
+    uint16_t selected_snow = s_filament_state.snow;
     xSemaphoreGive(s_lock);
     char gs[16];
     bool got_gs = dc_bambu_find_string(json, "\"gcode_state\"", gs, sizeof gs);  // print state
@@ -286,6 +288,17 @@ static void parse_report(const char *json)
     xSemaphoreGive(s_lock);
 
     if (fila_changed) ESP_LOGI(TAG, "active filament: %s", fila[0] ? fila : "(none)");
+    if (request_pushall && s_client != NULL) {
+        int msg_id = esp_mqtt_client_publish(s_client, s_request_topic,
+                                             PUSHALL, 0, 0, 0);
+        if (msg_id < 0) {
+            ESP_LOGW(TAG, "external filament snow=0x%04x has no cached type; pushall request failed",
+                     (unsigned)selected_snow);
+        } else {
+            ESP_LOGI(TAG, "external filament snow=0x%04x has no cached type; requested pushall",
+                     (unsigned)selected_snow);
+        }
+    }
     if (got_bed) ESP_LOGD(TAG, "bed=%.1f chamber=%.1f", bed, got_cham ? cham : NAN);
 }
 

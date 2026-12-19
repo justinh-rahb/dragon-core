@@ -364,6 +364,8 @@ typedef struct {
     char material[16];
     bool virtual_slot_known[2];  // Bambu virtual spool IDs 254 and 255
     char virtual_slot_type[2][16];
+    bool refresh_requested;
+    bool refresh_pending;
 } dc_bambu_filament_state_t;
 
 static inline bool dc_bambu_modern_snow(const char *print, uint16_t *snow)
@@ -482,6 +484,8 @@ static inline dc_fila_result_t dc_bambu_active_filament_update(
             state->modern_selection = false;
             state->have_material = false;
             state->material[0] = '\0';
+            state->refresh_requested = false;
+            state->refresh_pending = false;
             return DC_FILA_EMPTY;
         }
         if (!state->modern_selection || state->snow != incoming) {
@@ -489,6 +493,8 @@ static inline dc_fila_result_t dc_bambu_active_filament_update(
             state->snow = incoming;
             state->have_material = false;
             state->material[0] = '\0';
+            state->refresh_requested = false;
+            state->refresh_pending = false;
         }
     }
     if (state->modern_selection && print && *print == '{') {
@@ -496,11 +502,15 @@ static inline dc_fila_result_t dc_bambu_active_filament_update(
         if (r == DC_FILA_PRESENT) {
             snprintf(state->material, sizeof state->material, "%s", out);
             state->have_material = true;
+            state->refresh_requested = false;
+            state->refresh_pending = false;
             return r;
         }
         if (r == DC_FILA_EMPTY) {
             state->have_material = false;
             state->material[0] = '\0';
+            state->refresh_requested = false;
+            state->refresh_pending = false;
             return r;
         }
         unsigned unit_id = state->snow >> 8;
@@ -510,10 +520,14 @@ static inline dc_fila_result_t dc_bambu_active_filament_update(
             if (!type[0]) {
                 state->have_material = false;
                 state->material[0] = '\0';
+                state->refresh_requested = false;
+                state->refresh_pending = false;
                 return DC_FILA_EMPTY;
             }
             snprintf(state->material, sizeof state->material, "%s", type);
             state->have_material = true;
+            state->refresh_requested = false;
+            state->refresh_pending = false;
             snprintf(out, outsz, "%s", state->material);
             return DC_FILA_PRESENT;
         }
@@ -521,9 +535,21 @@ static inline dc_fila_result_t dc_bambu_active_filament_update(
             snprintf(out, outsz, "%s", state->material);
             return DC_FILA_PRESENT;
         }
+        if ((unit_id == 254 || unit_id == 255) && !state->refresh_requested) {
+            state->refresh_requested = true;
+            state->refresh_pending = true;
+        }
         return DC_FILA_ABSENT;
     }
     return dc_bambu_active_filament(json, out, outsz);
+}
+
+static inline bool dc_bambu_filament_take_refresh_request(
+    dc_bambu_filament_state_t *state)
+{
+    bool pending = state->refresh_pending;
+    state->refresh_pending = false;
+    return pending;
 }
 
 
