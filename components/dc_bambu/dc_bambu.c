@@ -49,11 +49,11 @@ static const char *TAG = "dc_bambu";
 #define KEY_SER  "bb_serial"
 #define KEY_CODE "bb_code"
 
-// A full "pushall" report is ~10-15 KB. esp-mqtt fragments payloads larger than
-// its RX buffer; we reassemble up to RX_CAP (bed_temper is near the front of the
-// print object, so a truncated tail still yields the follow signal).
+// Full reports from newer Bambu printers can exceed 32 KB. In particular,
+// P2S reports place print.vir_slot after a large device/AMS section, so a 16 KB
+// cap silently drops the external-spool material even after a pushall refresh.
 #define MQTT_BUF   8192
-#define RX_CAP     16384
+#define RX_CAP     32768
 #define COMPLETION_HOLD_US 7500000LL
 
 // One pushall on connect; required on P1/A1 (delta-only), harmless on X1.

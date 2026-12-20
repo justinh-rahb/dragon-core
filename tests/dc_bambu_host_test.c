@@ -242,19 +242,30 @@ int main(void)
             &state, DC_FILA_PRESENT, "TPU");
     }
 
-    // Reproduce the bounded MQTT receive buffer: the modern selection and slot
-    // are complete, but an unrelated large field leaves the outer JSON open.
+    // Reproduce a P2S pushall report: its active snow field arrives early, but
+    // vir_slot is just beyond the old 16 KB RX cap. A clipped report requests
+    // refresh but cannot resolve TPU; after reassembly with the larger cap, the
+    // same report must resolve the external material.
     {
-        const size_t cap = 16384;
+        const size_t cap = 32768;
+        const size_t old_cap = 16384;
         char *large = malloc(cap);
-        const char *prefix = "{\"print\":{\"device\":{\"extruder\":{\"info\":[{\"snow\":65280}]}},\"vir_slot\":[{\"id\":255,\"tray_type\":\"TPU\"}],\"filler\":\"";
+        const char *prefix = "{\"print\":{\"device\":{\"extruder\":{\"info\":[{\"snow\":65280}]}},\"filler\":\"";
+        const char *suffix = "\",\"vir_slot\":[{\"id\":\"255\",\"tray_type\":\"TPU\"}]}}";
         size_t n = strlen(prefix);
         memcpy(large, prefix, n);
-        memset(large + n, 'x', cap - n - 1);
-        large[cap - 1] = '\0';
+        memset(large + n, 'x', 17000);
+        n += 17000;
+        memcpy(large + n, suffix, strlen(suffix) + 1);
         dc_bambu_filament_state_t state = {0};
-        expect_fila_update("RX limit nested material", large, &state,
-                           DC_FILA_PRESENT, "TPU");
+        char saved = large[old_cap - 1];
+        large[old_cap - 1] = '\0';
+        expect_fila_update("old RX cap misses P2S virtual slot", large, &state,
+                           DC_FILA_ABSENT, NULL);
+        expect_pushall_request("P2S virtual slot was clipped", &state, 1);
+        large[old_cap - 1] = saved;
+        expect_fila_update("expanded RX cap resolves P2S virtual slot", large,
+                           &state, DC_FILA_PRESENT, "TPU");
         free(large);
     }
 
