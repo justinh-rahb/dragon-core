@@ -99,7 +99,11 @@ static inline const char *dc_bambu_json_direct_member(const char *object,
                                                        const char *key)
 {
     const char *limit = dc_bambu_json_object_end(object);
-    if (!limit) return NULL;
+    // The printer's push-status can be larger than our bounded RX buffer. Its
+    // useful nested fields often arrive before the cut, so scan the available
+    // prefix instead of rejecting every member when the outer object is open.
+    if (!limit) limit = object ? object + strlen(object) : NULL;
+    if (!object || !limit || *object != '{') return NULL;
     size_t key_len = strlen(key);
     int depth = 0;
     for (const char *p = object + 1; p < limit; p++) {
@@ -236,6 +240,53 @@ static inline const char *dc_bambu_json_next_array_object(const char *cursor,
     return NULL;
 }
 
+// Resolve a modern external-spool selection. Recent Bambu firmware reports the
+// active address in print.device.extruder.info[].snow, packed as
+// (tray/AMS ID << 8) | slot. External virtual slots use IDs 254/255 and their
+// material is reported in print.vir_slot. Return false when `snow` does not
+// indicate an external slot so older tray_now/vt_tray reports can still work.
+static inline bool dc_bambu_modern_external_filament(const char *print,
+                                                       char *out, size_t outsz,
+                                                       dc_fila_result_t *result)
+{
+    const char *device = dc_bambu_json_direct_member(print, "device");
+    const char *extruder = device ? dc_bambu_json_direct_member(device, "extruder") : NULL;
+    const char *info = extruder ? dc_bambu_json_direct_member(extruder, "info") : NULL;
+    const char *entry = info ? dc_bambu_json_next_array_object(NULL, info) : NULL;
+    long snow = -1;
+    if (!entry || !dc_bambu_json_member_long(entry, "snow", &snow)) return false;
+
+    long tray_id = (snow >> 8) & 0xff;
+    if (tray_id != 254 && tray_id != 255) return false;
+
+    // A modern external selection takes precedence over tray_now. If this is a
+    // delta without its virtual-slot payload, preserve the last known filament
+    // instead of falling back to a potentially stale AMS selection.
+    const char *slots = dc_bambu_json_direct_member(print, "vir_slot");
+    if (!slots || *slots != '[') {
+        *result = DC_FILA_ABSENT;
+        return true;
+    }
+    const char *slot = NULL;
+    while ((slot = dc_bambu_json_next_array_object(
+                slot ? dc_bambu_json_object_end(slot) + 1 : NULL, slots))) {
+        long id = -1;
+        if (!dc_bambu_json_member_long(slot, "id", &id) || id != tray_id) continue;
+        char type[16] = {0};
+        if (!dc_bambu_json_member_string(slot, "tray_type", type, sizeof type)) {
+            *result = DC_FILA_ABSENT;
+        } else if (type[0]) {
+            snprintf(out, outsz, "%s", type);
+            *result = DC_FILA_PRESENT;
+        } else {
+            *result = DC_FILA_EMPTY;
+        }
+        return true;
+    }
+    *result = DC_FILA_ABSENT;
+    return true;
+}
+
 // Resolve the ACTIVE filament type from a Bambu report. Bambu lists loaded filaments
 // under print.ams (AMS units, tray[].tray_type) and print.vt_tray (external spool),
 // with print.ams.tray_now selecting the active global tray index (254 = external
@@ -243,6 +294,12 @@ static inline const char *dc_bambu_json_next_array_object(const char *cursor,
 static inline dc_fila_result_t dc_bambu_active_filament(const char *json, char *out, size_t outsz)
 {
     out[0] = '\0';
+    const char *print = dc_bambu_json_direct_member(json, "print");
+    if (print && *print == '{') {
+        dc_fila_result_t modern_result = DC_FILA_ABSENT;
+        if (dc_bambu_modern_external_filament(print, out, outsz, &modern_result))
+            return modern_result;
+    }
     const char *ams = dc_bambu_json_find_object(json, "\"ams\"");
     const char *vt = dc_bambu_json_find_object(json, "\"vt_tray\"");
     if ((!ams || *ams != '{') && (!vt || *vt != '{')) return DC_FILA_ABSENT;
@@ -299,6 +356,202 @@ static inline dc_fila_result_t dc_bambu_active_filament(const char *json, char *
     }
     return DC_FILA_ABSENT;       // couldn't resolve -> don't clobber the last value
 }
+
+typedef struct {
+    bool modern_selection;
+    uint16_t snow;
+    bool have_material;
+    char material[16];
+    bool virtual_slot_known[2];  // Bambu virtual spool IDs 254 and 255
+    char virtual_slot_type[2][16];
+    bool refresh_requested;
+    bool refresh_pending;
+} dc_bambu_filament_state_t;
+
+static inline bool dc_bambu_modern_snow(const char *print, uint16_t *snow)
+{
+    const char *device = dc_bambu_json_direct_member(print, "device");
+    const char *extruder = device ? dc_bambu_json_direct_member(device, "extruder") : NULL;
+    const char *info = extruder ? dc_bambu_json_direct_member(extruder, "info") : NULL;
+    const char *entry = info ? dc_bambu_json_next_array_object(NULL, info) : NULL;
+    long value = -1;
+    if (!entry || !dc_bambu_json_member_long(entry, "snow", &value) ||
+        value < 0 || value > UINT16_MAX) return false;
+    *snow = (uint16_t)value;
+    return true;
+}
+
+// Resolve a currently selected modern snow address from whichever part of the
+// report carries its material. ABSENT means this delta omitted that slot's data.
+static inline dc_fila_result_t dc_bambu_modern_filament(const char *print,
+                                                         uint16_t snow,
+                                                         char *out, size_t outsz)
+{
+    unsigned unit_id = snow >> 8, tray_id = snow & 0xff;
+    char type[16] = {0};
+    if (unit_id == 254 || unit_id == 255) {
+        const char *slots = dc_bambu_json_direct_member(print, "vir_slot");
+        const char *slot = NULL;
+        const char *cursor = NULL;
+        while (slots && *slots == '[' &&
+               (slot = dc_bambu_json_next_array_object(cursor, slots))) {
+            long id = -1;
+            if (dc_bambu_json_member_long(slot, "id", &id) && id == unit_id) {
+                if (!dc_bambu_json_member_string(slot, "tray_type", type, sizeof type))
+                    return DC_FILA_ABSENT;
+                if (!type[0]) return DC_FILA_EMPTY;
+                snprintf(out, outsz, "%s", type);
+                return DC_FILA_PRESENT;
+            }
+            const char *end = dc_bambu_json_object_end(slot);
+            if (!end) break;
+            cursor = end + 1;
+        }
+        return DC_FILA_ABSENT;
+    }
+
+    const char *ams = dc_bambu_json_direct_member(print, "ams");
+    const char *units = ams ? dc_bambu_json_direct_member(ams, "ams") : NULL;
+    const char *unit = NULL;
+    const char *unit_cursor = NULL;
+    while (units && *units == '[' &&
+           (unit = dc_bambu_json_next_array_object(unit_cursor, units))) {
+        long id = -1;
+        if (dc_bambu_json_member_long(unit, "id", &id) && id == (long)unit_id) {
+            const char *trays = dc_bambu_json_direct_member(unit, "tray");
+            const char *tray = NULL;
+            const char *tray_cursor = NULL;
+            while (trays && *trays == '[' &&
+                   (tray = dc_bambu_json_next_array_object(tray_cursor, trays))) {
+                long tray_id_in_report = -1;
+                if (dc_bambu_json_member_long(tray, "id", &tray_id_in_report) &&
+                    tray_id_in_report == (long)tray_id) {
+                    if (!dc_bambu_json_member_string(tray, "tray_type", type, sizeof type))
+                        return DC_FILA_ABSENT;
+                    if (!type[0]) return DC_FILA_EMPTY;
+                    snprintf(out, outsz, "%s", type);
+                    return DC_FILA_PRESENT;
+                }
+                const char *end = dc_bambu_json_object_end(tray);
+                if (!end) break;
+                tray_cursor = end + 1;
+            }
+            return DC_FILA_ABSENT;
+        }
+        const char *end = dc_bambu_json_object_end(unit);
+        if (!end) break;
+        unit_cursor = end + 1;
+    }
+    return DC_FILA_ABSENT;
+}
+
+// Bambu sends push-status deltas, so the virtual-slot catalog can arrive before
+// the extruder selects that slot (or after a temporary no-selection update).
+// Keep the two external-slot materials independently from the active selector.
+static inline void dc_bambu_cache_virtual_slots(
+    const char *print, dc_bambu_filament_state_t *state)
+{
+    const char *slots = dc_bambu_json_direct_member(print, "vir_slot");
+    const char *slot = NULL;
+    const char *cursor = NULL;
+    while (slots && *slots == '[' &&
+           (slot = dc_bambu_json_next_array_object(cursor, slots))) {
+        long id = -1;
+        char type[16];
+        if (dc_bambu_json_member_long(slot, "id", &id) &&
+            (id == 254 || id == 255) &&
+            dc_bambu_json_member_string(slot, "tray_type", type, sizeof type)) {
+            unsigned index = (unsigned)id - 254U;
+            snprintf(state->virtual_slot_type[index],
+                     sizeof state->virtual_slot_type[index], "%s", type);
+            state->virtual_slot_known[index] = true;
+        }
+        const char *end = dc_bambu_json_object_end(slot);
+        if (!end) break;
+        cursor = end + 1;
+    }
+}
+
+static inline dc_fila_result_t dc_bambu_active_filament_update(
+    const char *json, char *out, size_t outsz, dc_bambu_filament_state_t *state)
+{
+    out[0] = '\0';
+    const char *print = dc_bambu_json_direct_member(json, "print");
+    if (print && *print == '{') dc_bambu_cache_virtual_slots(print, state);
+    uint16_t incoming = 0;
+    if (print && *print == '{' && dc_bambu_modern_snow(print, &incoming)) {
+        if (incoming == UINT16_MAX) {
+            state->modern_selection = false;
+            state->have_material = false;
+            state->material[0] = '\0';
+            state->refresh_requested = false;
+            state->refresh_pending = false;
+            return DC_FILA_EMPTY;
+        }
+        if (!state->modern_selection || state->snow != incoming) {
+            state->modern_selection = true;
+            state->snow = incoming;
+            state->have_material = false;
+            state->material[0] = '\0';
+            state->refresh_requested = false;
+            state->refresh_pending = false;
+        }
+    }
+    if (state->modern_selection && print && *print == '{') {
+        dc_fila_result_t r = dc_bambu_modern_filament(print, state->snow, out, outsz);
+        if (r == DC_FILA_PRESENT) {
+            snprintf(state->material, sizeof state->material, "%s", out);
+            state->have_material = true;
+            state->refresh_requested = false;
+            state->refresh_pending = false;
+            return r;
+        }
+        if (r == DC_FILA_EMPTY) {
+            state->have_material = false;
+            state->material[0] = '\0';
+            state->refresh_requested = false;
+            state->refresh_pending = false;
+            return r;
+        }
+        unsigned unit_id = state->snow >> 8;
+        if ((unit_id == 254 || unit_id == 255) &&
+            state->virtual_slot_known[unit_id - 254U]) {
+            const char *type = state->virtual_slot_type[unit_id - 254U];
+            if (!type[0]) {
+                state->have_material = false;
+                state->material[0] = '\0';
+                state->refresh_requested = false;
+                state->refresh_pending = false;
+                return DC_FILA_EMPTY;
+            }
+            snprintf(state->material, sizeof state->material, "%s", type);
+            state->have_material = true;
+            state->refresh_requested = false;
+            state->refresh_pending = false;
+            snprintf(out, outsz, "%s", state->material);
+            return DC_FILA_PRESENT;
+        }
+        if (state->have_material) {
+            snprintf(out, outsz, "%s", state->material);
+            return DC_FILA_PRESENT;
+        }
+        if ((unit_id == 254 || unit_id == 255) && !state->refresh_requested) {
+            state->refresh_requested = true;
+            state->refresh_pending = true;
+        }
+        return DC_FILA_ABSENT;
+    }
+    return dc_bambu_active_filament(json, out, outsz);
+}
+
+static inline bool dc_bambu_filament_take_refresh_request(
+    dc_bambu_filament_state_t *state)
+{
+    bool pending = state->refresh_pending;
+    state->refresh_pending = false;
+    return pending;
+}
+
 
 // Index of the zone whose base name is the LONGEST case-insensitive prefix of
 // `filament` (so "PETG-CF" resolves to a custom "PETG-CF" over "PETG", and

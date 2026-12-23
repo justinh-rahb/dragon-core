@@ -49,11 +49,11 @@ static const char *TAG = "dc_bambu";
 #define KEY_SER  "bb_serial"
 #define KEY_CODE "bb_code"
 
-// A full "pushall" report is ~10-15 KB. esp-mqtt fragments payloads larger than
-// its RX buffer; we reassemble up to RX_CAP (bed_temper is near the front of the
-// print object, so a truncated tail still yields the follow signal).
+// Full reports from newer Bambu printers can exceed 32 KB. In particular,
+// P2S reports place print.vir_slot after a large device/AMS section, so a 16 KB
+// cap silently drops the external-spool material even after a pushall refresh.
 #define MQTT_BUF   8192
-#define RX_CAP     16384
+#define RX_CAP     32768
 #define COMPLETION_HOLD_US 7500000LL
 
 // One pushall on connect; required on P1/A1 (delta-only), harmless on X1.
@@ -69,6 +69,7 @@ static dc_bambu_status_t        s_status = {
     .state = DC_BAMBU_DISABLED, .bed_temp = NAN, .bed_target = NAN, .chamber_temp = NAN,
     .chamber_temp_age_ms = UINT32_MAX, .progress = -1,
 };
+static dc_bambu_filament_state_t s_filament_state;
 static esp_mqtt_client_handle_t s_client = NULL;
 
 static char   s_report_topic[80]  = {0};   // device/<serial>/report
@@ -192,7 +193,12 @@ static void parse_report(const char *json)
     // field; only the legacy flat chamber_temper is read here. Bed follow (the
     // goal) works on all models via bed_temper/bed_target_temper.
     char fila[16];
-    dc_fila_result_t fr = dc_bambu_active_filament(json, fila, sizeof fila);
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    dc_fila_result_t fr = dc_bambu_active_filament_update(
+        json, fila, sizeof fila, &s_filament_state);
+    bool request_pushall = dc_bambu_filament_take_refresh_request(&s_filament_state);
+    uint16_t selected_snow = s_filament_state.snow;
+    xSemaphoreGive(s_lock);
     char gs[16];
     bool got_gs = dc_bambu_find_string(json, "\"gcode_state\"", gs, sizeof gs);  // print state
     uint32_t print_error_code = 0;
@@ -282,6 +288,17 @@ static void parse_report(const char *json)
     xSemaphoreGive(s_lock);
 
     if (fila_changed) ESP_LOGI(TAG, "active filament: %s", fila[0] ? fila : "(none)");
+    if (request_pushall && s_client != NULL) {
+        int msg_id = esp_mqtt_client_publish(s_client, s_request_topic,
+                                             PUSHALL, 0, 0, 0);
+        if (msg_id < 0) {
+            ESP_LOGW(TAG, "external filament snow=0x%04x has no cached type; pushall request failed",
+                     (unsigned)selected_snow);
+        } else {
+            ESP_LOGI(TAG, "external filament snow=0x%04x has no cached type; requested pushall",
+                     (unsigned)selected_snow);
+        }
+    }
     if (got_bed) ESP_LOGD(TAG, "bed=%.1f chamber=%.1f", bed, got_cham ? cham : NAN);
 }
 
@@ -305,6 +322,7 @@ static void mqtt_event_handler(void *args, esp_event_base_t base, int32_t id, vo
         s_status.chamber_temp = NAN;
         s_status.chamber_temp_age_ms = UINT32_MAX;
         s_chamber_temp_us = 0;
+        memset(&s_filament_state, 0, sizeof s_filament_state);
         xSemaphoreGive(s_lock);
         esp_mqtt_client_subscribe(s_client, s_report_topic, 0);
         esp_mqtt_client_publish(s_client, s_request_topic, PUSHALL, 0, 0, 0);
@@ -317,6 +335,7 @@ static void mqtt_event_handler(void *args, esp_event_base_t base, int32_t id, vo
         s_status.chamber_temp = NAN;
         s_status.chamber_temp_age_ms = UINT32_MAX;
         s_chamber_temp_us = 0;
+        memset(&s_filament_state, 0, sizeof s_filament_state);
         xSemaphoreGive(s_lock);
         break;
 
@@ -366,6 +385,7 @@ static void status_reset(dc_bambu_state_t state)
     s_has_observed_active_job = false;
     s_completion_visible = false;
     s_completion_until_us = 0;
+    memset(&s_filament_state, 0, sizeof s_filament_state);
     xSemaphoreGive(s_lock);
 }
 
